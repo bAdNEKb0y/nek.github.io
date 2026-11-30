@@ -109,7 +109,7 @@ export function pollPad(now) {
     // Dribble : coup sec du stick droit (dans sa direction) ou RB / clic stick droit (vers où on court)
     if (!S.rFlick && rm > .8) { S.rFlick = true; H.skill?.(rx / rm, ry / rm); }
     else if (S.rFlick && rm < .35) S.rFlick = false;
-    if (down(5) || down(11)) { const m = Math.hypot(x, y); H.skill?.(m > .2 ? x / m : 0, m > .2 ? y / m : 0); }
+    if (down(5) || down(11)) { const m = Math.hypot(x, y); H.skill?.(m > .2 ? x / m : 0, m > .2 ? y / m : 0, true); }
   } else {
     S.rFlick = rm > .8;
     // Navigation dans les menus

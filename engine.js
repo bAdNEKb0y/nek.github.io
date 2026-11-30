@@ -431,7 +431,7 @@ function humanControl(G, s, I, dt) {
     // Feinte au joystick : un brusque changement de direction près d'un défenseur efface le joueur
     c.skillCd = Math.max(0, (c.skillCd || 0) - dt);
     // Geste technique au « coup sec » de joystick (petit pont, crochet, roulette)
-    if (I.skill && !I.noSkill && c.skillCd <= 0 && G.state === 'play' && dribbleMove(G, c, I.skx, I.sky)) return;
+    if (I.skill && (!I.noSkill || I.skBtn) && c.skillCd <= 0 && G.state === 'play' && dribbleMove(G, c, I.skx, I.sky)) return;
     if (mag > .6) {
       const nx = I.jx / I.mag, ny = I.jy / I.mag;
       if (!I.noSkill && c.jdx != null && c.skillCd <= 0 && nx * c.jdx + ny * c.jdy < -.15 && G.state === 'play') {

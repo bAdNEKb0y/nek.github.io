@@ -917,6 +917,7 @@ const ptrs = new Map();
 function hit(x, y) {
   const g = R.ctrl;
   if (R.menuBtn && Math.hypot(x - R.menuBtn.x, y - R.menuBtn.y) < R.menuBtn.r) return 'M';
+  if (g.dOn && Math.hypot(x - g.dx, y - g.dy) < g.dr * 1.3) return 'D';
   if (Math.hypot(x - g.bx, y - g.by) < g.br * 1.45) return 'B';
   if (Math.hypot(x - g.ax, y - g.ay) < g.ar * 1.5) return 'A';
   if ((SET.lefty ? x > R.W * .5 : x < R.W * .5) && y > R.hud) return 'J';
@@ -949,6 +950,7 @@ cv.addEventListener('pointerdown', e => {
   const [x, y] = xy(e), k = hit(x, y);
   if (!k) return;
   if (k === 'M') { openMenu(); return; }
+  if (k === 'D') { dribbleBtn(); return; }
   ptrs.set(e.pointerId, k);
   try { cv.setPointerCapture(e.pointerId); } catch { }
   if (k === 'B') { LI.bDown = true; LI.b++; }
@@ -983,6 +985,12 @@ addEventListener('keyup', e => {
   if (e.code === 'KeyJ' || e.code === 'KeyF') aRelease();
   if ((e.code === 'KeyK' || e.code === 'KeyG' || e.code === 'Space') && LI.bDown) bRelease();
 });
+/** Bouton DRIBBLE : geste technique vers où on court (ou vers le but adverse à l'arrêt), même si les feintes automatiques sont coupées */
+function dribbleBtn(x, y) {
+  if (x === undefined) { const u = LI.tx + PAD.x, v = LI.ty + PAD.y, m = Math.hypot(u, v); x = m > .2 ? u / m : 1; y = m > .2 ? v / m : 0; }
+  if (!x && !y) { x = 1; y = 0; }
+  LI.sk = (LI.sk || 0) + 1; LI.skx = x; LI.sky = y; LI.skb = (LI.skb || 0) + 1; LI.dFlash = .2; buzz(12);
+}
 /* Manette */
 function bPress() { if (LI.bDown) return; LI.bDown = true; LI.b++; }
 function bRelease() { if (!LI.bDown) return; localKick(1.3); LI.bDown = false; LI.relCharge = GAME?.localCharge || 0; LI.rel++; }
@@ -1013,14 +1021,15 @@ initPad({
   swap: () => { if (!myBall()) { LI.a++; LI.aFlash = .15; } },
   menu: () => openMenu(),
   emote: () => padEmote(),
-  skill: (x, y) => {
+  skill: (x, y, btn) => {
+    if (btn) { dribbleBtn(x || undefined, y || undefined); return; }
     if (SET.skills === false) { if (!LI.skTip) { LI.skTip = 1; toast('Dribbles désactivés : active « Dribbles et feintes » dans les Paramètres'); } return; }
     if (!x && !y) { x = 1; y = 0; } // à l'arrêt : vers le but adverse (toujours à droite de l'écran)
     LI.sk = (LI.sk || 0) + 1; LI.skx = x; LI.sky = y;
   },
   back: () => { if (closeTop()) return; const h = document.querySelector('.screen:not([hidden]) [data-home]'); if (h) h.click(); },
   start: () => { if (!$('#menu').hidden) $('#menu').hidden = true; },
-  onJoin: p => { const L = padLabels(); toast(`🎮 Manette détectée · ${L.A} passe · ${L.X} en l'air · ${L.B} tir · ${L.LB} changer · stick droit dribble · ${L.SE} réactions`); },
+  onJoin: p => { const L = padLabels(); toast(`🎮 Manette détectée · ${L.A} passe · ${L.X} en l'air · ${L.B} tir · ${L.LB} changer · ${L.RB} dribble · ${L.SE} réactions`); },
   onLeave: () => toast('Manette déconnectée'),
 });
 /** Entrée locale en coordonnées terrain */
@@ -1030,16 +1039,16 @@ function localWorldInput() {
   const m = Math.hypot(u, v); if (m > 1) { u /= m; v /= m; }
   const [jx, jy] = R.toWorld(u, v);
   const [sx, sy] = LI.sk ? R.toWorld(LI.skx, LI.sky) : [0, 0];
-  return { jx, jy, m: Math.min(1, m), a: LI.a, l: LI.l, b: LI.b, d: LI.bDown, r: LI.rel, rc: LI.relCharge, k: LI.sk || 0, kx: sx, ky: sy, nf: SET.skills === false ? 1 : 0 };
+  return { jx, jy, m: Math.min(1, m), a: LI.a, l: LI.l, b: LI.b, d: LI.bDown, r: LI.rel, rc: LI.relCharge, k: LI.sk || 0, kb: LI.skb || 0, kx: sx, ky: sy, nf: SET.skills === false ? 1 : 0 };
 }
 /** Transforme un état d'entrée (compteurs) en fronts pour le moteur */
 function toEngine(raw, prev) {
   if (!raw) return blankInput();
   const I = { jx: raw.jx || 0, jy: raw.jy || 0, mag: clamp(raw.m || 0, 0, 1), bDown: !!raw.d, relCharge: clamp(raw.rc || 0, 0, 1),
     a: raw.a > prev.a, lob: (raw.l || 0) > (prev.l || 0), b: raw.b > prev.b, rel: raw.r > prev.r,
-    skill: (raw.k || 0) > (prev.k || 0), skx: +raw.kx || 0, sky: +raw.ky || 0, noSkill: !!raw.nf };
+    skill: (raw.k || 0) > (prev.k || 0), skBtn: (raw.kb || 0) > (prev.kb || 0), skx: +raw.kx || 0, sky: +raw.ky || 0, noSkill: !!raw.nf };
   if (I.mag > 0 && Math.hypot(I.jx, I.jy) > 0) { const n = Math.hypot(I.jx, I.jy); I.jx = I.jx / n * I.mag; I.jy = I.jy / n * I.mag; }
-  prev.a = raw.a; prev.l = raw.l || 0; prev.b = raw.b; prev.r = raw.r; prev.k = raw.k || 0;
+  prev.a = raw.a; prev.l = raw.l || 0; prev.b = raw.b; prev.r = raw.r; prev.k = raw.k || 0; prev.kb = raw.kb || 0;
   return I;
 }
 
@@ -1138,7 +1147,7 @@ function frame(now) {
   pollPad(now);
   const g = GAME;
   if (g && !g.done) {
-    LI.aFlash = Math.max(0, LI.aFlash - dt);
+    LI.aFlash = Math.max(0, LI.aFlash - dt); LI.dFlash = Math.max(0, (LI.dFlash || 0) - dt);
     const mine = localWorldInput();
     const paused = !$('#menu').hidden && !g.online;
     if (g.host) {
