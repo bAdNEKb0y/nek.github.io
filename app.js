@@ -524,7 +524,7 @@ async function enterRoom(code, role) {
   const room = new Room(code, { uid: ME.id, name: ME.display, rating: ME.rating, fav: LOB.team }, role);
   ROOM = room;
   Object.assign(room.state, { dur: LOB.dur, mode: LOB.mode, dpack: LOB.dpack, drounds: LOB.drounds, assistOk: LOB.assistOk, assist: !!SET.assist });
-  room.on('peer', p => { LOB.peer = p; renderLobby(); maybeStart(); if (DUEL && !DUEL.done && !p) { toast('Ton adversaire s\'est déconnecté.'); endDuel('quit'); } if (GAME && GAME.online) GAME.peerSeen = p ? performance.now() : GAME.peerSeen; if (GAME && GAME.online && !p) GAME.peerGoneAt ||= performance.now(); if (GAME && p) GAME.peerGoneAt = 0; });
+  room.on('peer', p => { LOB.peer = p; renderLobby(); maybeStart(); duelPeer(p); if (GAME && GAME.online) GAME.peerSeen = p ? performance.now() : GAME.peerSeen; if (GAME && GAME.online && !p) GAME.peerGoneAt ||= performance.now(); if (GAME && p) GAME.peerGoneAt = 0; });
   room.on('link', l => { renderNet(l); if (GAME) GAME.net = l; });
   room.on('full', () => { toast('Cette salle est déjà complète.'); leaveRoom(); });
   room.on('msg', onRoomMsg);
@@ -537,6 +537,7 @@ async function enterRoom(code, role) {
   if (role === 'guest') setTimeout(() => { if (ROOM === room && !LOB?.peer && !GAME) toast('Personne dans cette salle… ton ami est peut-être parti. Tu peux quitter et le défier à ton tour.'); }, 15000);
 }
 async function leaveRoom() {
+  if (DUEL) quitDuel();
   const r = ROOM; ROOM = null; LOB = null;
   if (r) await r.leave();
   ME = await loadProfile() || ME; await loadCollection(); renderHome(); show('home');
@@ -602,6 +603,7 @@ function renderTLobby() {
   $('#tSides').innerHTML = col(0) + '<div class="vsx">VS</div>' + col(1);
   $('#tSides').querySelectorAll('[data-side]').forEach(b => b.onclick = () => { LOB.side = +b.dataset.side; ROOM.setState({ side: LOB.side }); renderTLobby(); });
   $('#tSides').querySelectorAll('[data-club]').forEach(sel => sel.onchange = () => { const k = sel.dataset.club === '0' ? 'ca' : 'cb'; LOB[k] = +sel.value; ROOM.setState({ [k]: LOB[k] }); renderTLobby(); });
+  lockOpts('#tOpts', !host, (LOB.members || []).find(p => p.role === 'host')?.name);
   $('#tDur').innerHTML = [[120, '2 min'], [180, '3 min'], [300, '5 min']].map(([v, l]) => `<button class="chip" data-tdur="${v}" aria-pressed="${st.dur === v}" ${host ? '' : 'disabled'}>${l}</button>`).join('');
   $('#tDur').querySelectorAll('[data-tdur]').forEach(b => b.onclick = () => { LOB.dur = +b.dataset.tdur; ROOM.setState({ dur: LOB.dur }); renderTLobby(); });
   const others = members.filter(p => p.uid !== ME.id), notReady = others.filter(p => !p.ready);
@@ -669,6 +671,14 @@ function slotHTML(p, side, mine) {
   else t = TEAMS[p.team ?? 0];
   return `<div class="shirt">${shirtSVG(t.h)}</div><b>${esc(p.name)}${mine ? ' (toi)' : ''}</b><small>${p.rating} pts</small><span class="team">${esc(t.name)} · ${t.ovr}</span><span class="tag">${p.ready ? 'Prêt' : LOB.mode === 'duel' ? 'Pas encore prêt' : 'Choisit son équipe…'}</span>`;
 }
+/** Réglages de la salle : seul le créateur peut les changer, l'invité les voit verrouillés */
+function lockOpts(sel, locked, hostName) {
+  const box = $(sel); if (!box) return;
+  box.classList.toggle('locked', locked);
+  let n = box.querySelector('.lockmsg');
+  if (locked) { if (!n) { n = document.createElement('p'); n.className = 'lockmsg'; box.prepend(n); } n.textContent = `🔒 Réglages choisis par ${hostName || 'le créateur de la salle'}`; }
+  else n?.remove();
+}
 function renderLobby() {
   if (!LOB) return;
   const meP = { name: ME.display, rating: ME.rating, team: LOB.team, ready: LOB.ready };
@@ -686,6 +696,7 @@ function renderLobby() {
   chips('#drChips', [[3, '3'], [5, '5'], [10, '10']], drounds, 'drounds');
   const assistOk = src.assistOk ?? 1; if (!host) LOB.assistOk = assistOk;
   chips('#asChips', [[1, 'Autorisée'], [0, 'Désactivée']], assistOk, 'assistOk');
+  lockOpts('#hostOpts', !host, LOB.peer?.name);
   const duel = mode === 'duel';
   ['#durLbl', '#durChips', '#asLbl', '#asChips'].forEach(x => $(x).hidden = duel); ['#dpLbl', '#dpChips', '#drLbl', '#drChips'].forEach(x => $(x).hidden = !duel);
   $('#teamGrid').closest('.card').hidden = duel;
@@ -820,26 +831,71 @@ function drawPack(type, used) {
   got.forEach(id => used.add(id));
   return got;
 }
+/* Fiabilité : les messages peuvent se perdre (réseau, reconnexion). Chaque joueur renvoie donc
+   régulièrement où il en est (« dsync ») : l'autre rattrape le départ, la manche en cours, les packs
+   ouverts et la fin du duel, même s'il a raté un message. Une coupure courte n'arrête plus le duel. */
+let duelSyncT = 0, duelGoneT = 0, duelNextT = 0;
+const DUEL_GRACE = 20000;
 function startDuelHost() {
-  const d = { type: LOB.dpack, rounds: LOB.drounds, names: [ME.display, LOB.peer.name] };
+  const d = { id: Math.random().toString(36).slice(2, 9), type: LOB.dpack, rounds: LOB.drounds, names: [ME.display, LOB.peer.name] };
   ROOM.send('dstart', d); beginDuel(d, 0); nextDuelRound();
 }
 function beginDuel(d, side) {
   DUEL = { ...d, side, r: 0, sc: [0, 0], hist: [], cur: null, opened: [false, false], used: new Set(), done: false };
+  if (LOB) { LOB.leftDuel = null; LOB.ready = false; ROOM?.setState({ ready: false }); } // pour une revanche, chacun redit « prêt »
+  clearInterval(duelSyncT); duelSyncT = setInterval(duelSync, 1500);
   renderDuel(); show('pduel');
 }
+/** Envoie l'état du duel à l'adversaire (rattrapage des messages perdus) */
+function duelSync() {
+  const D = DUEL;
+  if (!D || !ROOM) { clearInterval(duelSyncT); return; }
+  const m = { id: D.id, r: D.r, op: D.opened[D.side] ? D.r : 0, done: D.done ? (D.reason || 'end') : '' };
+  if (D.side === 0) Object.assign(m, { type: D.type, rounds: D.rounds, names: D.names, packs: D.cur ? [D.cur[0], D.cur[1]] : null });
+  ROOM.send('dsync', m);
+  if (D.done && (D.syncLeft = (D.syncLeft ?? 4) - 1) <= 0) clearInterval(duelSyncT); // encore quelques envois après la fin, puis on s'arrête
+}
+function onDuelSync(m) {
+  if (!m || !m.id || !LOB) return;
+  if (LOB.leftDuel === m.id) return; // j'ai quitté ce duel : on ne m'y ramène pas
+  let D = DUEL;
+  if (LOB.role === 'guest' && m.type && (!D || D.id !== m.id)) {
+    if (m.done) return; // duel déjà fini, rien à rattraper
+    beginDuel({ id: m.id, type: m.type, rounds: m.rounds, names: m.names }, 1); D = DUEL;
+  }
+  if (!D || D.id !== m.id) return;
+  if (D.side === 1 && m.packs && m.r > D.r) duelRound({ r: m.r, packs: m.packs }); // manche ratée
+  if (m.op && m.op === D.r && !D.opened[1 - D.side]) { D.opened[1 - D.side] = true; settleDuelRound(); }
+  if (m.done && !D.done) { if (m.done === 'quit') toast('Ton adversaire a quitté le duel.'); endDuel(m.done === 'end' ? undefined : m.done); }
+}
+/** Adversaire parti : on attend un peu avant d'arrêter (une coupure de quelques secondes ne compte pas) */
+function duelPeer(p) {
+  const D = DUEL; if (!D || D.done) return;
+  if (p) { if (duelGoneT) { clearTimeout(duelGoneT); duelGoneT = 0; toast('Adversaire reconnecté ✓'); } return; }
+  if (duelGoneT) return;
+  toast('Ton adversaire a perdu la connexion… on l\'attend 20 s');
+  duelGoneT = setTimeout(() => { duelGoneT = 0; if (DUEL === D && !D.done && !LOB?.peer) { toast('Ton adversaire ne revient pas : duel terminé.'); endDuel('quit'); } }, DUEL_GRACE);
+}
+function quitDuel() {
+  const D = DUEL; if (D && !D.done) ROOM?.send('dquit', { id: D.id });
+  if (LOB && D) LOB.leftDuel = D.id;
+  clearInterval(duelSyncT); clearTimeout(duelNextT); clearTimeout(duelGoneT); duelGoneT = 0;
+  DUEL = null;
+}
 function nextDuelRound() {
-  const D = DUEL; if (!D || D.side !== 0) return;
+  const D = DUEL; if (!D || D.side !== 0 || D.done) return;
+  if (D.cur && !D.cur.settled) return; // manche en cours : pas de double clic
+  clearTimeout(duelNextT);
   const packs = [drawPack(D.type, D.used), drawPack(D.type, D.used)];
-  if (!packs[0].length || !packs[1].length) { ROOM.send('dend', { reason: 'cards' }); endDuel('cards'); return; }
-  const msg = { r: D.r + 1, packs };
+  if (!packs[0].length || !packs[1].length) { ROOM.send('dend', { id: D.id, reason: 'cards' }); endDuel('cards'); return; }
+  const msg = { id: D.id, r: D.r + 1, packs };
   ROOM.send('dround', msg); duelRound(msg);
 }
 function duelRound(m) {
   const D = DUEL; if (!D || m.r <= D.r) return;
   D.r = m.r; D.cur = m.packs; D.opened = [false, false];
   renderDuel();
-  showPack(D.type, m.packs[D.side], () => { D.opened[D.side] = true; ROOM?.send('dopen', { r: D.r }); settleDuelRound(); }, `Manche ${D.r} · ${PACKS[D.type].n}`, { duel: true });
+  showPack(D.type, m.packs[D.side], () => { D.opened[D.side] = true; ROOM?.send('dopen', { id: D.id, r: D.r }); settleDuelRound(); }, `Manche ${D.r} · ${PACKS[D.type].n}`, { duel: true });
 }
 function settleDuelRound() {
   const D = DUEL; if (!D) return;
@@ -851,18 +907,20 @@ function settleDuelRound() {
     tone(w === D.side ? 880 : 330, .2, 'triangle', .12, w === D.side ? 1320 : 220);
     const need = Math.floor(D.rounds / 2) + 1;
     if (D.r >= D.rounds || D.sc[0] >= need || D.sc[1] >= need) { D.done = true; cheer(); }
+    else if (D.side === 0) { clearTimeout(duelNextT); duelNextT = setTimeout(() => { if (DUEL === D) nextDuelRound(); }, 6000); } // manche suivante toute seule après 6 s
   }
   renderDuel();
 }
-function endDuel(reason) { if (!DUEL) return; DUEL.done = true; DUEL.reason = reason; renderDuel(); }
+function endDuel(reason) { if (!DUEL) return; if (!DUEL.done) DUEL.reason = reason; DUEL.done = true; clearTimeout(duelNextT); renderDuel(); }
 function onDuelMsg(k, d) {
-  if (k === 'dstart' && LOB?.role === 'guest') { beginDuel(d, 1); return true; }
-  if (!DUEL) return false;
+  if (k === 'dsync') { onDuelSync(d); return true; }
+  if (k === 'dstart' && LOB?.role === 'guest') { if (d?.id && LOB.leftDuel === d.id) return true; if (!DUEL || DUEL.id !== d.id || DUEL.done) beginDuel(d, 1); return true; }
+  if (!DUEL) return k[0] === 'd';
+  if (d?.id && d.id !== DUEL.id) return true; // message d'un ancien duel
   if (k === 'dround' && DUEL.side === 1) duelRound(d);
   else if (k === 'dopen' && d.r === DUEL.r) { DUEL.opened[1 - DUEL.side] = true; settleDuelRound(); }
-  else if (k === 'dnext' && DUEL.side === 1) { /* l'hôte relance */ }
   else if (k === 'dend') endDuel(d.reason || 'stop');
-  else if (k === 'dquit') { toast('Ton adversaire a quitté le duel.'); endDuel('quit'); }
+  else if (k === 'dquit') { if (!DUEL.done) toast('Ton adversaire a quitté le duel.'); endDuel('quit'); }
   else return false;
   return true;
 }
@@ -887,12 +945,12 @@ function renderDuel() {
   if (D.done) {
     const w = D.sc[me] > D.sc[op] ? me : D.sc[op] > D.sc[me] ? op : -1;
     acts.insertAdjacentHTML('beforeend', `<div class="winner"><small>${w < 0 ? 'Égalité' : w === me ? 'Tu gagnes le duel !' : 'Vainqueur du duel'}</small><b>${w < 0 ? 'Match nul' : esc(D.names[w])}</b><span>${D.sc[me]} – ${D.sc[op]}${D.reason === 'cards' ? ' · plus assez de cartes' : D.reason === 'quit' ? ' · abandon' : ''}</span></div>`);
-    mk('Retour à la salle', 'primary', () => { DUEL = null; if (LOB) { LOB.ready = false; ROOM?.setState({ ready: false }); renderLobby(); show('lobby'); } else { renderHome(); show('home'); } });
+    mk('Retour à la salle', 'primary', () => { quitDuel(); if (LOB) { LOB.ready = false; ROOM?.setState({ ready: false }); renderLobby(); show('lobby'); } else { renderHome(); show('home'); } });
   } else if (D.cur?.settled) {
     if (me === 0) mk('Manche suivante', 'primary', () => nextDuelRound());
-    else acts.insertAdjacentHTML('beforeend', `<p class="hint">${esc(D.names[0])} lance la manche suivante…</p>`);
-  } else if (D.cur && !D.opened[me]) mk('Ouvrir mon pack', 'primary', () => showPack(D.type, D.cur[me], () => { D.opened[me] = true; ROOM?.send('dopen', { r: D.r }); settleDuelRound(); }, `Manche ${D.r} · ${PACKS[D.type].n}`, { duel: true }));
-  if (!D.done) mk('Quitter le duel', '', () => { ROOM?.send('dquit', {}); DUEL = null; if (LOB) { LOB.ready = false; ROOM?.setState({ ready: false }); renderLobby(); show('lobby'); } });
+    else acts.insertAdjacentHTML('beforeend', `<p class="hint">Manche suivante dans quelques secondes…</p>`);
+  } else if (D.cur && !D.opened[me]) mk('Ouvrir mon pack', 'primary', () => showPack(D.type, D.cur[me], () => { D.opened[me] = true; ROOM?.send('dopen', { id: D.id, r: D.r }); settleDuelRound(); }, `Manche ${D.r} · ${PACKS[D.type].n}`, { duel: true }));
+  if (!D.done) mk('Quitter le duel', '', () => { quitDuel(); if (LOB) { LOB.ready = false; ROOM?.setState({ ready: false }); renderLobby(); show('lobby'); } });
   $('#dHist').innerHTML = D.hist.length ? `<h3>Manches</h3>${D.hist.map(h => `<div class="hrow"><span class="${h.w === me ? 'win' : ''}">${esc(D.names[me])} <b>${h.s[me]}</b></span><small>M${h.r}</small><span class="${h.w === op ? 'win' : ''}"><b>${h.s[op]}</b> ${esc(D.names[op])}</span></div>`).join('')}` : '';
 }
 
