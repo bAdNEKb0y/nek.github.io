@@ -460,8 +460,11 @@ export function createRenderer(canvas) {
       const pc = V.p[c]; inRange = Math.hypot(pc[0] - V.b[0], pc[1] - V.b[1]) < 3.8;
     }
     if (inRange) { ctx.strokeStyle = 'rgba(240,119,107,.5)'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(g.bx, g.by, g.br + 7 + Math.sin(performance.now() / 90) * 2, 0, Math.PI * 2); ctx.stroke(); }
-    g.dOn = has && !(pc && M.players[c]?.gk);
-    if (g.dOn) drawBtn(g.dx, g.dy, g.dr, 'DRIBBLE', I.dFlash > 0, '#c9a6ff', 0);
+    // DRIBBLE toujours visible ; plus pâle quand on n'a pas le ballon
+    g.dOn = true; const dReady = has && !M.players[c]?.gk;
+    const ga = ctx.globalAlpha; if (!dReady) ctx.globalAlpha = ga * .5;
+    drawBtn(g.dx, g.dy, g.dr, 'DRIBBLE', I.dFlash > 0, '#c9a6ff', 0);
+    ctx.globalAlpha = ga;
     drawBtn(g.bx, g.by, g.br, has ? 'TIR' : 'VOLER', I.bDown || inRange, has ? SIDE_COL[me] : '#f0776b', has ? ui.localCharge : 0);
   }
   /** Manette branchée : pas de boutons tactiles, juste un rappel discret des touches */
@@ -470,8 +473,8 @@ export function createRenderer(canvas) {
     const gkHas = own >= 0 && M.players[own].gk && M.players[own].t === me;
     const held = I.aDown ? Math.min(1, (performance.now() - I.aT) / 320) : 0;
     const items = has || gkHas
-      ? [...(has ? [[L.RB, 'DRIBBLE', '#c9a6ff', 0]] : []), [L.A, held >= 1 ? 'EN L\'AIR' : 'PASSE', '#7fd99a', held], [L.X, 'EN L\'AIR', '#5ad1e6', 0], [L.B, 'TIR', '#f0776b', has ? ui.localCharge : 0]]
-      : [[L.A, 'CHANGER', '#7fd99a', 0], [L.B, 'VOLER', '#f0776b', 0], [L.LB, 'CHANGER', '#ffe08a', 0]];
+      ? [[L.RB, 'DRIBBLE', '#c9a6ff', 0], [L.A, held >= 1 ? 'EN L\'AIR' : 'PASSE', '#7fd99a', held], [L.X, 'EN L\'AIR', '#5ad1e6', 0], [L.B, 'TIR', '#f0776b', has ? ui.localCharge : 0]]
+      : [[L.A, 'CHANGER', '#7fd99a', 0], [L.B, 'VOLER', '#f0776b', 0], [L.RB, 'DRIBBLE', '#c9a6ff', 0]];
     const fz = R.H < 420 ? 12 : 14, rad = fz * .95;
     ctx.font = `700 ${fz}px ${FD}`; ctx.textBaseline = 'middle';
     let x = R.W - 12 - (ui.safeR || 0); const y = R.H - 18 - rad;
