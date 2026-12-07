@@ -194,12 +194,13 @@ export class Room {
 
 /** Partie rapide : apparie les joueurs qui attendent. Résout {code, role}.
  *  Poignée de main : le plus ancien des deux envoie une offre, l'autre l'accepte. Les « fantômes »
- *  (onglet fermé, réseau coupé) qui ne répondent pas sont ignorés pendant 20 s. */
+ *  (onglet fermé, réseau coupé) qui ne répondent pas sont ignorés pendant 8 s. */
 export function quickMatch(me, onWaiting) {
-  let ch, done = false, offerT = 0, waitT = 0, waitFor = null, pendingTo = null;
+  let ch, acceptedFrom = null, done = false, offerT = 0, waitT = 0, pollT = 0, waitFor = null, pendingTo = null;
   const myCode = newCode(), at = Date.now(), ignore = new Map();
   const p = new Promise((resolve, reject) => {
-    const finish = res => { if (done) return; done = true; clearTimeout(offerT); clearTimeout(waitT); setTimeout(() => { sb.removeChannel(ch); resolve(res); }, 300); };
+    // on quitte la file tout de suite, mais on écoute encore 3 s pour répondre à une offre renvoyée (si notre « accept » s'est perdu)
+    const finish = res => { if (done) return; done = true; clearTimeout(offerT); clearTimeout(waitT); clearInterval(pollT); ch.untrack?.().catch?.(() => { }); setTimeout(() => sb.removeChannel(ch), 3000); setTimeout(() => resolve(res), 300); };
     const pick = () => {
       if (done || pendingTo) return;
       const now = Date.now();
@@ -211,17 +212,26 @@ export function quickMatch(me, onWaiting) {
       const partner = i % 2 === 0 ? all[i + 1] : all[i - 1];
       if (!partner) return;
       if (i % 2 === 1) { // le plus ancien de la paire fait l'offre ; s'il ne répond jamais, c'est un fantôme
-        if (waitFor !== partner.uid) { clearTimeout(waitT); waitFor = partner.uid; waitT = setTimeout(() => { if (done) return; ignore.set(waitFor, Date.now() + 20000); waitFor = null; pick(); }, 5000); }
+        if (waitFor !== partner.uid) { clearTimeout(waitT); waitFor = partner.uid; waitT = setTimeout(() => { if (done) return; ignore.set(waitFor, Date.now() + 8000); waitFor = null; pick(); }, 6500); }
         return;
       }
       pendingTo = partner.uid;
-      ch.send({ type: 'broadcast', event: 'offer', payload: { from: me.uid, to: partner.uid, code: myCode } });
-      offerT = setTimeout(() => { ignore.set(pendingTo, Date.now() + 20000); pendingTo = null; pick(); }, 3500);
+      // l'offre peut se perdre : on la renvoie 3 fois (toutes les 1,5 s) avant de considérer l'autre comme un fantôme
+      let tries = 0;
+      const sendOffer = () => {
+        if (done || pendingTo !== partner.uid) return;
+        if (tries++ >= 3) { ignore.set(pendingTo, Date.now() + 8000); pendingTo = null; pick(); return; }
+        ch.send({ type: 'broadcast', event: 'offer', payload: { from: me.uid, to: partner.uid, code: myCode } });
+        offerT = setTimeout(sendOffer, 1500);
+      };
+      sendOffer();
     };
     ch = sb.channel('quick', { config: { presence: { key: me.uid }, broadcast: { self: false } } });
     ch.on('presence', { event: 'sync' }, pick);
     ch.on('broadcast', { event: 'offer' }, ({ payload: o }) => {
-      if (done || !o || o.to !== me.uid) return;
+      if (!o || o.to !== me.uid) return;
+      if (done) { if (o.from === acceptedFrom) ch.send({ type: 'broadcast', event: 'accept', payload: { from: me.uid, to: o.from } }); return; }
+      acceptedFrom = o.from;
       if (pendingTo && pendingTo !== o.from) { clearTimeout(offerT); pendingTo = null; } // l'autre est plus ancien : on accepte son offre
       ch.send({ type: 'broadcast', event: 'accept', payload: { from: me.uid, to: o.from } });
       finish({ code: o.code, role: 'guest' });
@@ -231,10 +241,10 @@ export function quickMatch(me, onWaiting) {
       finish({ code: myCode, role: 'host' });
     });
     ch.subscribe(async st => {
-      if (st === 'SUBSCRIBED') await ch.track({ uid: me.uid, code: myCode, at, name: me.name });
-      else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { if (!done) reject(new Error(st)); }
+      if (st === 'SUBSCRIBED') { await ch.track({ uid: me.uid, code: myCode, at, name: me.name }); clearInterval(pollT); pollT = setInterval(pick, 2000); } // on regarde aussi quand un joueur ignoré redevient disponible
+      else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { clearInterval(pollT); if (!done) reject(new Error(st)); }
     });
   });
-  p.cancel = () => { done = true; clearTimeout(offerT); clearTimeout(waitT); if (ch) sb.removeChannel(ch); };
+  p.cancel = () => { done = true; clearTimeout(offerT); clearTimeout(waitT); clearInterval(pollT); if (ch) sb.removeChannel(ch); };
   return p;
 }

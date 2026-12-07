@@ -206,7 +206,7 @@ $('#bQuick').addEventListener('click', async () => {
     const q = QM = quickMatch({ uid: ME.id, name: ME.display });
     try {
       const r = await q; if (QM !== q) return; QM = null; stopQuickUI();
-      enterRoom(r.code, r.role); return;
+      enterRoom(r.code, r.role, true); return;
     } catch {
       if (QM !== q) return; // annulé pendant ce temps
       $('#quickTxt').textContent = `Connexion perdue, nouvel essai (${tries + 1})… touche pour annuler`;
@@ -518,25 +518,40 @@ const myTeamObj = idx => idx === -1 && COL ? customTeam(COL.team) : TEAMS[Math.m
 
 /* ---------- Salle ---------- */
 let ROOM = null, LOB = null;
-async function enterRoom(code, role) {
+/** Partie rapide : si l'adversaire n'arrive pas (ou repart) dans la salle, on relance la recherche toute seule */
+let quickAloneT = 0;
+function quickAlone(room, wait) {
+  clearTimeout(quickAloneT);
+  quickAloneT = setTimeout(async () => {
+    quickAloneT = 0;
+    if (ROOM !== room || !LOB?.quick || LOB.peer || GAME || DUEL || $('#lobby').hidden) return; // seulement si on attend dans la salle
+    toast('Adversaire introuvable : nouvelle recherche…');
+    await leaveRoom();
+    if (!QM) $('#bQuick').click();
+  }, wait);
+}
+async function enterRoom(code, role, quick = false) {
+  clearTimeout(quickAloneT);
   if (ROOM) await ROOM.leave();
-  LOB = { code, role, team: ME.fav_team === 'PERSO' && COL ? -1 : teamIdx(ME.fav_team), ready: false, dur: 180, mode: 'match', dpack: 'stars', drounds: 5, assistOk: 1, matchNo: 0, peer: null };
+  LOB = { code, role, quick, team: ME.fav_team === 'PERSO' && COL ? -1 : teamIdx(ME.fav_team), ready: false, dur: 180, mode: 'match', dpack: 'stars', drounds: 5, assistOk: 1, matchNo: 0, peer: null };
   const room = new Room(code, { uid: ME.id, name: ME.display, rating: ME.rating, fav: LOB.team }, role);
   ROOM = room;
   Object.assign(room.state, { dur: LOB.dur, mode: LOB.mode, dpack: LOB.dpack, drounds: LOB.drounds, assistOk: LOB.assistOk, assist: !!SET.assist });
-  room.on('peer', p => { LOB.peer = p; renderLobby(); maybeStart(); duelPeer(p); if (GAME && GAME.online) GAME.peerSeen = p ? performance.now() : GAME.peerSeen; if (GAME && GAME.online && !p) GAME.peerGoneAt ||= performance.now(); if (GAME && p) GAME.peerGoneAt = 0; });
+  room.on('peer', p => { LOB.peer = p; renderLobby(); maybeStart(); duelPeer(p); if (LOB.quick && !GAME) { if (p) { clearTimeout(quickAloneT); quickAloneT = 0; } else if (!quickAloneT) quickAlone(room, 12000); } if (GAME && GAME.online) GAME.peerSeen = p ? performance.now() : GAME.peerSeen; if (GAME && GAME.online && !p) GAME.peerGoneAt ||= performance.now(); if (GAME && p) GAME.peerGoneAt = 0; });
   room.on('link', l => { renderNet(l); if (GAME) GAME.net = l; });
   room.on('full', () => { toast('Cette salle est déjà complète.'); leaveRoom(); });
   room.on('msg', onRoomMsg);
   $('#roomCode').textContent = code;
   renderLobby(); show('lobby');
   room.on('net', (st, n) => { if (ROOM !== room || GAME) return; const el = $('#netPill'); if (st === 'retry') { el.textContent = n ? `Reconnexion… (essai ${n})` : 'Reconnexion…'; el.className = 'netpill bad'; } else renderNet(room.linkInfo()); });
+  if (quick) quickAlone(room, 9000); // l'adversaire doit arriver dans les 9 s
   try { await room.join(); renderNet(room.linkInfo()); }
   catch { if (ROOM === room) { toast('Connexion à la salle impossible. Vérifie ta connexion.'); leaveRoom(); } return; }
   // invité arrivé dans une salle vide : le créateur est sûrement parti
-  if (role === 'guest') setTimeout(() => { if (ROOM === room && !LOB?.peer && !GAME) toast('Personne dans cette salle… ton ami est peut-être parti. Tu peux quitter et le défier à ton tour.'); }, 15000);
+  if (role === 'guest' && !quick) setTimeout(() => { if (ROOM === room && !LOB?.peer && !GAME) toast('Personne dans cette salle… ton ami est peut-être parti. Tu peux quitter et le défier à ton tour.'); }, 15000);
 }
 async function leaveRoom() {
+  clearTimeout(quickAloneT);
   if (DUEL) quitDuel();
   const r = ROOM; ROOM = null; LOB = null;
   if (r) await r.leave();
@@ -639,7 +654,7 @@ $('#tStart').addEventListener('click', () => {
   LOB.matchNo++;
   const cfg = { multi: true, teams, dur: st.dur, n: LOB.matchNo, mid: `${LOB.code}-${Math.random().toString(36).slice(2, 7)}`, diff: 1,
     slots: members.map(p => p.side), assist: members.map(p => p.assist), uids: members.map(p => p.uid), pn: members.map(p => p.name), names: [nm(0), nm(1)] };
-  ROOM.send('tstart', cfg); setTimeout(() => ROOM?.send('tstart', cfg), 500); // envoyé deux fois au cas où
+  ROOM.send('tstart', cfg); resendStart('tstart', cfg);
   startMulti(cfg, 0);
 });
 // notification touchée alors que le jeu est déjà ouvert
@@ -731,9 +746,11 @@ async function maybeStart() {
   LOB.matchNo++;
   const cfg = { teams, dur: LOB.dur, assist: [!!(LOB.assistOk && SET.assist), !!(LOB.assistOk && peer.assist !== false)], n: LOB.matchNo, mid: `${LOB.code}-${Math.random().toString(36).slice(2, 8)}`, uids: [ME.id, LOB.peer.uid], names: [ME.display, LOB.peer.name] };
   ROOM.send('start', cfg);
-  startOnline(cfg, 0);
+  startOnline(cfg, 0); resendStart('start', cfg);
 }
 function onRoomMsg(k, d) {
+  // départ renvoyé plusieurs fois par l'hôte : chaque match (mid) ne démarre qu'une fois
+  if ((k === 'start' || k === 'tstart') && LOB && d?.mid) { if ((LOB.seen ||= new Set()).has(d.mid)) return; if (LOB.role === 'guest' && !GAME) LOB.seen.add(d.mid); }
   if (k === 'start' && LOB?.role === 'guest' && !LOB.multi && !GAME) { LOB.matchNo = d.n; startOnline(d, 1); return; }
   if (k === 'tstart' && LOB?.multi && LOB.role === 'guest' && !GAME) {
     const s = (d.uids || []).indexOf(ME.id);
@@ -1125,6 +1142,17 @@ function startSolo() {
   const t0 = teamIdx(ME?.fav_team || 'PSG'); let t1 = Math.floor(Math.random() * TEAMS.length); if (!custom && t1 === t0) t1 = (t1 + 1) % TEAMS.length;
   const cfg = { teams: [custom ? customTeam(COL.team) : TEAMS[t0], TEAMS[t1]], dur: SET.soloDur || 180, diff: SET.diff ?? 1, assist: [!!SET.assist] };
   beginGame({ cfg, side: 0, online: false, names: [ME?.display || 'Toi', 'Ordi'] });
+}
+/** Le message de départ peut se perdre : l'hôte le renvoie jusqu'à ce que tous les invités jouent (15 s max) */
+function resendStart(kind, cfg) {
+  const g = GAME, t0 = performance.now();
+  const tick = () => {
+    if (GAME !== g || !g || g.done || !ROOM || performance.now() - t0 > 15000) return;
+    const need = g.multi ? g.slots.map((_, i) => i).filter(i => i > 0 && !(g.left?.has(i))) : [1];
+    if (need.every(i => g.remotes[i])) return; // tout le monde a bien démarré
+    ROOM.send(kind, cfg); setTimeout(tick, 800);
+  };
+  setTimeout(tick, 800);
 }
 function startOnline(cfg, side) {
   beginGame({ cfg, side, online: true, names: cfg.names, uids: cfg.uids });
