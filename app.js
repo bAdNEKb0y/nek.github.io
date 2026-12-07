@@ -654,8 +654,8 @@ $('#tStart').addEventListener('click', () => {
   LOB.matchNo++;
   const cfg = { multi: true, teams, dur: st.dur, n: LOB.matchNo, mid: `${LOB.code}-${Math.random().toString(36).slice(2, 7)}`, diff: 1,
     slots: members.map(p => p.side), assist: members.map(p => p.assist), uids: members.map(p => p.uid), pn: members.map(p => p.name), names: [nm(0), nm(1)] };
-  ROOM.send('tstart', cfg); resendStart('tstart', cfg);
-  startMulti(cfg, 0);
+  ROOM.send('tstart', cfg);
+  startMulti(cfg, 0); resendStart('tstart', cfg);
 });
 // notification touchée alors que le jeu est déjà ouvert
 navigator.serviceWorker?.addEventListener('message', e => {
@@ -763,7 +763,7 @@ function onRoomMsg(k, d) {
   if (k === 'emo') { if (d && Number.isInteger(d.e) && Number.isInteger(d.s) && d.s !== GAME.slot) addReact(GAME, GAME.multi ? d.s : 1 - GAME.slot, d.e); return; }
   if (k === 's' && !GAME.host) GAME.onSnap(d);
   else if (k === 'i' && GAME.host) { const s = GAME.multi ? d.s : 1; if (s > 0 && s < GAME.slots.length) GAME.remotes[s] = d; }
-  else if (k === 'end' && !GAME.host) GAME.onEnd(d);
+  else if (k === 'end' && !GAME.host) { if (!d?.mid || d.mid === GAME.cfg?.mid) GAME.onEnd(d); } // fin d'un ancien match : ignorée
   else if (k === 'quit') {
     if (!GAME.multi) GAME.forfeit(true, 'Ton adversaire a abandonné.');
     else if (d?.host) GAME.forfeit(false, 'L\'hôte a quitté le match.');
@@ -1253,7 +1253,7 @@ function frame(now) {
       g.V = snapshot(g.G);
       if (g.G.ended && !g.done) {
         const sum = summary(g.G);
-        if (g.online) { ROOM.send('end', sum); setTimeout(() => ROOM?.send('end', sum), 400); }
+        if (g.online) { const em = { ...sum, mid: g.cfg.mid }; ROOM.send('end', em); for (let i = 1; i <= 8; i++) setTimeout(() => ROOM?.send('end', em), i * 1000); } // renvoyé 8 s : l'invité ne reste jamais bloqué en fin de match
         finishGame(sum);
       }
     } else {
@@ -1335,7 +1335,7 @@ function quitOnline() {
 $('#bQuit').addEventListener('click', () => {
   $('#menu').hidden = true;
   if (!GAME) return;
-  if (GAME.online) { ROOM?.send('quit', { host: GAME.host, s: GAME.slot }); GAME.forfeit(false, GAME.multi ? 'Tu as quitté le match.' : 'Tu as abandonné le match.'); }
+  if (GAME.online) { const q = { host: GAME.host, s: GAME.slot }; ROOM?.send('quit', q); [500, 1200, 2500].forEach(t => setTimeout(() => ROOM?.send('quit', q), t)); GAME.forfeit(false, GAME.multi ? 'Tu as quitté le match.' : 'Tu as abandonné le match.'); }
   else { stopReplay(GAME); crowdStop(); clearReacts(GAME); GAME = null; renderHome(); show('home'); }
 });
 
